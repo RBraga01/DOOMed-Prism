@@ -34,30 +34,35 @@ class _QueuedRouterProxy:
     dispatching immediately. Drained by VoiceHostSession.drain_commands(),
     which InputPipeline.tick() replays onto the real, private ActionRouter.
 
-    Each entry is stamped with the epoch live at the moment it was queued
-    (self.epoch, a plain int VoiceHostSession keeps in sync with its own
-    _epoch -- see _set_epoch). drain() runs on the Qt thread, after the
-    fact, and discards any entry whose stamp no longer matches: that is
-    the epoch mechanism's real enforcement point, not the write itself,
-    so no lock is needed -- a bare int attribute read/write is atomic
-    under the GIL. See spec R16 and the final whole-branch review's Fix 2
-    (supersedes I1 and the parked Task-3 finding).
+    Each entry is stamped, at write time, with producer_epoch -- written
+    ONLY by VoiceHostSession._run_once (the voice thread), once per cycle,
+    right after its own epoch-staleness check passes. drain() -- called
+    from the Qt thread -- compares that stamp against current_epoch,
+    written ONLY by _set_epoch (the four lifecycle methods: start/suspend/
+    resume/close) and read ONLY here and in spoken_fire_edge(). Splitting
+    the single old shared `epoch` attribute into these two producer-owned
+    and consumer-owned attributes removes a write-write race: previously
+    _run_once's own "pin" (a write to the same attribute _set_epoch writes)
+    could be overwritten by a concurrent suspend()+resume() pair landing
+    between the pin and the actual queue write, letting a stale result be
+    stamped with the post-resume epoch and pass drain() as fresh. See spec
+    R16, the final whole-branch review's Fix 2, and the project owner's
+    direct PR review that found this regression -- this design eliminates
+    the race outright, superseding the old single-attribute design's
+    "the pin narrows the window" reasoning, which was not sufficient.
 
-    Precise guarantee, not an overclaim: a suspend() landing between
-    _run_once's epoch check and this proxy's own write can, in one narrow
-    interleaving, still write an entry that an IMMEDIATE bare drain() would
-    fail to catch (the write picks up whatever epoch happens to be live at
-    that instant). The entry is guaranteed filtered once ANY further
-    lifecycle transition (resume(), another suspend(), close()) has bumped
-    the epoch again before the next real drain() -- which every actual
-    DoomHostWidget call site ensures, directly or via the _on_tick
-    re-affirming-suspend hardening for the one pathway (_on_ipc_disconnect)
-    that does not otherwise stop ticking before the next resume().
+    Because _run_once calls never overlap each other (one background
+    thread, sequential loop) and lifecycle transitions never write
+    producer_epoch, there is no remaining write-write or write-read race on
+    either attribute: producer_epoch is effectively voice-thread-local, and
+    current_epoch is Qt-thread-owned with only GIL-atomic int reads from
+    the other side. No lock is needed.
     """
 
     def __init__(self, maxsize: int = _ROUTER_QUEUE_MAXSIZE) -> None:
         self._queue: queue.Queue[tuple[int, RouterCall]] = queue.Queue(maxsize=maxsize)
-        self.epoch = 0
+        self.current_epoch = 0  # consumer side: written only by _set_epoch, read only by drain()
+        self.producer_epoch = 0  # producer side: written only by _run_once, read only by _put()
 
     def pulse(self, action: Action) -> None:
         self._put(RouterCall("pulse", action))
@@ -67,7 +72,7 @@ class _QueuedRouterProxy:
 
     def _put(self, call: RouterCall) -> None:
         try:
-            self._queue.put_nowait((self.epoch, call))
+            self._queue.put_nowait((self.producer_epoch, call))
         except queue.Full:
             # A full queue means the Qt tick isn't draining -- a deeper
             # problem than voice. Drop rather than block the capture thread
@@ -81,7 +86,7 @@ class _QueuedRouterProxy:
                 stamped_epoch, call = self._queue.get_nowait()
             except queue.Empty:
                 break
-            if stamped_epoch == self.epoch:
+            if stamped_epoch == self.current_epoch:
                 calls.append(call)
             # else: produced under a superseded epoch -- discard, not requeue.
         return calls
@@ -96,17 +101,19 @@ class _QueuedFireEdge:
     coalescing -- a second edge before the first is drained changes nothing
     observable, so it's simply dropped rather than queued or blocking.
 
-    Stamped with self.epoch the same way _QueuedRouterProxy is -- see that
-    class's docstring for the mechanism.
+    Stamped with producer_epoch and compared against current_epoch the same
+    way _QueuedRouterProxy is -- see that class's docstring for the full
+    mechanism and the write-write race this split eliminates.
     """
 
     def __init__(self) -> None:
         self._queue: queue.Queue[tuple[int, bool]] = queue.Queue(maxsize=1)
-        self.epoch = 0
+        self.current_epoch = 0  # consumer side: written only by _set_epoch
+        self.producer_epoch = 0  # producer side: written only by _run_once
 
     def set(self) -> None:
         try:
-            self._queue.put_nowait((self.epoch, True))
+            self._queue.put_nowait((self.producer_epoch, True))
         except queue.Full:
             pass
 
@@ -115,7 +122,7 @@ class _QueuedFireEdge:
             stamped_epoch, _ = self._queue.get_nowait()
         except queue.Empty:
             return False
-        return stamped_epoch == self.epoch
+        return stamped_epoch == self.current_epoch
 
     def clear(self) -> None:
         try:
@@ -179,12 +186,12 @@ class VoiceHostSession:
     # -- lifecycle --
 
     def _set_epoch(self, value: int) -> None:
-        # The single place self._epoch, self._router_proxy.epoch and
-        # self._fire_edge.epoch are written, so the three copies can never
-        # drift out of sync.
+        # The single place self._epoch and both proxies' current_epoch are
+        # written, so the three copies can never drift out of sync. Never
+        # writes producer_epoch -- that belongs solely to _run_once.
         self._epoch = value
-        self._router_proxy.epoch = value
-        self._fire_edge.epoch = value
+        self._router_proxy.current_epoch = value
+        self._fire_edge.current_epoch = value
 
     def start(self) -> None:
         if self._closed:
@@ -255,17 +262,19 @@ class VoiceHostSession:
             return
         if epoch_at_start != self._epoch:
             return  # suspend/resume/close happened before or during capture -- discard, not a failure
-        # Pin both queues to the epoch THIS cycle was produced under. A
-        # suspend() landing between here and the actual queue writes inside
-        # check_result/dispatch_result below (the narrower, previously-parked
-        # gap) will still bump self._epoch and re-stamp the proxies via
-        # _set_epoch -- but re-affirming epoch_at_start here first means any
-        # write that manages to land before that bump is stamped correctly
-        # stale, not with whatever epoch happens to be live at that instant.
-        # Either way, drain()/spoken_fire_edge() reject it once epoch has
-        # moved on -- no lock, no reach into VoiceWorker/RavenSpokenFireSource.
-        self._router_proxy.epoch = epoch_at_start
-        self._fire_edge.epoch = epoch_at_start
+        # Stamp both proxies' producer_epoch with the epoch THIS cycle was
+        # produced under. producer_epoch is written ONLY here (the voice
+        # thread) and read ONLY by _put()/set() at write time below, so a
+        # concurrent suspend()/resume() pair landing between here and the
+        # actual queue writes inside check_result/dispatch_result cannot
+        # overwrite it -- _set_epoch only ever touches current_epoch. Any
+        # entry queued this cycle carries epoch_at_start regardless of how
+        # many lifecycle transitions land in between; drain()/
+        # spoken_fire_edge() then compare it against current_epoch (the
+        # Qt-thread-owned, possibly-since-bumped value) and discard on
+        # mismatch. No lock needed -- see _QueuedRouterProxy's docstring.
+        self._router_proxy.producer_epoch = epoch_at_start
+        self._fire_edge.producer_epoch = epoch_at_start
         consumed = False
         try:
             consumed = self._fire.check_result(result, now)

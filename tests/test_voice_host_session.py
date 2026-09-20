@@ -259,12 +259,40 @@ def test_a_suspend_landing_between_the_epoch_check_and_the_queue_write_is_filter
     assert session.spoken_fire_edge() is False
 
 
+def test_a_suspend_then_resume_landing_before_the_enqueue_still_discards() -> None:
+    # The bug this guards: the old design let _run_once's own "pin" get
+    # overwritten by a concurrent suspend()+resume() pair landing between
+    # the epoch check and the actual queue write, so a pre-hide command
+    # could be stamped with the POST-resume epoch and pass as fresh. Fixed
+    # by splitting the old shared `epoch` attribute into a producer-owned
+    # producer_epoch (written only by _run_once) and a consumer-owned
+    # current_epoch (written only by _set_epoch) -- see _QueuedRouterProxy's
+    # docstring.
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "weapon one")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    original_dispatch = session._worker.dispatch_result
+
+    def suspend_then_resume_before_the_enqueue(result) -> None:
+        session.suspend()
+        session.resume()
+        original_dispatch(result)
+
+    session._worker.dispatch_result = suspend_then_resume_before_the_enqueue  # type: ignore[assignment]
+
+    session._run_once(0.0)
+
+    assert session.drain_commands() == []
+    assert session.spoken_fire_edge() is False
+
+
 def test_lifecycle_transitions_keep_the_proxy_and_fire_edge_epochs_in_sync() -> None:
     session = VoiceHostSession(FakeAudioSource(b"clip"), FakeAsrBackend(), sleep=lambda s: None)
 
     def _synced() -> bool:
         return (
-            session._epoch == session._router_proxy.epoch == session._fire_edge.epoch
+            session._epoch
+            == session._router_proxy.current_epoch
+            == session._fire_edge.current_epoch
         )
 
     assert _synced()
