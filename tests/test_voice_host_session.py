@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import queue
+import threading
+import time
 
 from pewpew.input.actions import Action
-from pewpew.voice.host_session import RouterCall, _QueuedFireEdge, _QueuedRouterProxy
+from pewpew.voice.asr import AsrResult, AsrStatus, FakeAsrBackend
+from pewpew.voice.audio import FakeAudioSource
+from pewpew.voice.host_session import RouterCall, VoiceHostSession, _QueuedFireEdge, _QueuedRouterProxy
 
 
 def test_router_proxy_records_pulse_and_discrete_as_router_calls() -> None:
@@ -80,3 +84,225 @@ def test_fire_edge_clear_discards_a_pending_edge() -> None:
     edge.clear()
 
     assert edge.spoken_fire_edge() is False
+
+
+def test_run_once_captures_and_transcribes_exactly_once_per_cycle() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    audio = FakeAudioSource(b"clip")
+    session = VoiceHostSession(audio, backend, sleep=lambda s: None)
+
+    session._run_once(0.0)
+
+    assert backend.calls == [b"clip"]  # one capture, one transcribe -- not two
+
+
+def test_run_once_dispatches_a_command_the_old_design_would_have_lost() -> None:
+    # A phrase that would have been captured by a fire-only cycle under the
+    # superseded alternating-cycles design is no longer lost: the one shared
+    # result is tried against the command grammar too.
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+
+    session._run_once(0.0)
+
+    from pewpew.input.actions import Action
+    from pewpew.voice.host_session import RouterCall
+    assert session.drain_commands() == [RouterCall("discrete", Action.PAUSE)]
+
+
+def test_run_once_gives_fire_precedence_over_command() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pew pew")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+
+    session._run_once(0.0)
+
+    assert session.spoken_fire_edge() is True
+    assert session.drain_commands() == []  # never tried as a command
+
+
+def test_run_once_tries_command_only_when_fire_did_not_consume_the_result() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "weapon one")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+
+    session._run_once(0.0)
+
+    from pewpew.input.actions import Action
+    from pewpew.voice.host_session import RouterCall
+    assert session.spoken_fire_edge() is False
+    assert session.drain_commands() == [RouterCall("pulse", Action.WEAPON_1)]
+
+
+def test_suspend_clears_both_queues_immediately() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    session._run_once(0.0)
+    assert session.drain_commands() != []  # sanity: something was queued
+
+    backend2 = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    session2 = VoiceHostSession(FakeAudioSource(b"clip"), backend2, sleep=lambda s: None)
+    session2._run_once(0.0)
+    session2.suspend()
+
+    assert session2.drain_commands() == []
+    assert session2.spoken_fire_edge() is False
+
+
+def test_a_capture_that_spans_a_suspend_is_discarded_not_dispatched() -> None:
+    # sleep() runs between audio.start() and audio.stop(), inside the capture
+    # step -- the exact injection point to simulate a suspend() landing while
+    # a capture is already in flight, before its result is ever known.
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend)
+
+    def sleep_then_suspend(_seconds: float) -> None:
+        session.suspend()
+
+    session._sleep = sleep_then_suspend
+    session._listen_window_s = 3.0
+
+    session._run_once(0.0)
+
+    assert session.drain_commands() == []
+    assert session.spoken_fire_edge() is False
+
+
+def test_resume_after_suspend_allows_a_fresh_cycle_to_dispatch() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    session.suspend()
+    session.resume()
+
+    session._run_once(0.0)
+
+    from pewpew.input.actions import Action
+    from pewpew.voice.host_session import RouterCall
+    assert session.drain_commands() == [RouterCall("discrete", Action.PAUSE)]
+
+
+def test_fire_path_failures_do_not_reset_the_command_path_counter() -> None:
+    # The superseded shared-counter design let frequent fire successes reset
+    # the counter moments before a persistently failing command step, making
+    # that threshold practically unreachable -- this proves the fix.
+    from pewpew.voice.host_session import _FAILURE_DISABLE_THRESHOLD
+
+    class _CommandAlwaysRaisesBackend:
+        def transcribe(self, wav_bytes: bytes) -> AsrResult:
+            return AsrResult(AsrStatus.TRANSCRIPT, "pause")
+
+    session = VoiceHostSession(
+        FakeAudioSource(b"clip"), _CommandAlwaysRaisesBackend(), sleep=lambda s: None,
+    )
+    session._worker.dispatch_result = lambda result: (_ for _ in ()).throw(RuntimeError("boom"))
+
+    for _ in range(_FAILURE_DISABLE_THRESHOLD - 1):
+        session._run_once(0.0)
+        assert session.disabled is False  # fire keeps succeeding every cycle throughout
+
+    session._run_once(0.0)
+
+    assert session.disabled is True
+
+
+def test_command_path_success_does_not_reset_the_fire_path_counter() -> None:
+    from pewpew.voice.host_session import _FAILURE_DISABLE_THRESHOLD
+
+    backend = FakeAsrBackend(
+        [AsrResult(AsrStatus.TRANSCRIPT, "pause")] * _FAILURE_DISABLE_THRESHOLD
+    )
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    session._fire.check_result = lambda result, now: (_ for _ in ()).throw(RuntimeError("boom"))
+
+    for _ in range(_FAILURE_DISABLE_THRESHOLD - 1):
+        session._run_once(0.0)
+        assert session.disabled is False  # command keeps succeeding every cycle throughout
+
+    session._run_once(0.0)
+
+    assert session.disabled is True
+
+
+def test_a_capture_failure_counts_against_both_paths() -> None:
+    from pewpew.voice.host_session import _FAILURE_DISABLE_THRESHOLD
+
+    class _RaisingBackend:
+        def transcribe(self, wav_bytes: bytes) -> AsrResult:
+            raise RuntimeError("boom")
+
+    session = VoiceHostSession(FakeAudioSource(b"clip"), _RaisingBackend(), sleep=lambda s: None)
+
+    for _ in range(_FAILURE_DISABLE_THRESHOLD - 1):
+        session._run_once(0.0)
+
+    assert session.disabled is False
+    session._run_once(0.0)
+    assert session.disabled is True
+
+
+def test_a_real_thread_can_be_started_and_closed() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")] * 50)
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+
+    session.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not session.drain_commands():
+        time.sleep(0.01)
+    session.close(timeout_s=2.0)
+
+
+def test_close_returns_within_its_bounded_timeout_while_the_backend_is_blocked() -> None:
+    class _BlockingBackend:
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self._release = threading.Event()
+
+        def transcribe(self, wav_bytes: bytes) -> AsrResult:
+            self.entered.set()
+            self._release.wait()
+            return AsrResult(AsrStatus.TRANSCRIPT, "pause")
+
+        def release(self) -> None:
+            self._release.set()
+
+    backend = _BlockingBackend()
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    session.start()
+    assert backend.entered.wait(timeout=2.0), "thread never reached the blocked transcribe() call"
+
+    started = time.monotonic()
+    session.close(timeout_s=0.3)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0  # close() returned long before the backend was ever released
+    backend.release()  # let the real thread finish so the test process can exit cleanly
+
+
+def test_a_late_result_after_close_is_discarded_and_never_enqueued() -> None:
+    class _BlockingBackend:
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self._release = threading.Event()
+
+        def transcribe(self, wav_bytes: bytes) -> AsrResult:
+            self.entered.set()
+            self._release.wait()
+            return AsrResult(AsrStatus.TRANSCRIPT, "pause")
+
+        def release(self) -> None:
+            self._release.set()
+
+    backend = _BlockingBackend()
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    session.start()
+    assert backend.entered.wait(timeout=2.0)
+    session.close(timeout_s=0.3)
+
+    backend.release()  # the blocked call finally completes, long after the epoch moved on
+    time.sleep(0.3)  # give the (already-stopped, but still finishing) thread a moment
+
+    assert session.drain_commands() == []
+    assert session.spoken_fire_edge() is False
+
+
+def test_constructing_a_session_never_starts_a_thread() -> None:
+    session = VoiceHostSession(FakeAudioSource(b"clip"), FakeAsrBackend())
+    assert session._thread is None
