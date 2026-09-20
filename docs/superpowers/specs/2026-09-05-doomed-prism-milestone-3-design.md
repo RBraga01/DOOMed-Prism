@@ -784,8 +784,16 @@ lock needed, since only one cycle is ever in flight.
   `spoken_fire` parameter — `ActionRouter` stays exactly as private as it is
   today. `tick()` drains it once per call and replays each `RouterCall` onto
   its own private `self._router`, the same pattern the existing
-  `spoken_fire_edge()` check already uses. `host_widget.py` passes the same
-  `VoiceHostSession` instance to both `spoken_fire=` and `voice_commands=`.
+  `spoken_fire_edge()` check already uses — with one exception: a voice
+  `RouterCall` carrying `Action.PAUSE` (kind `"discrete"`) routes through the
+  existing `toggle_pause()` instead of a direct `self._router.discrete()`
+  call, so `InputPipeline.paused` stays truthful for any producer of
+  `Action.PAUSE`, not only gaze/click. Without this, a spoken "pause"
+  desynchronises `paused` from the actual game state, and hiding the host
+  while voice-paused sends a second `DISCRETE PAUSE` that un-pauses the game
+  while it is concealed (final whole-branch review, C1). `host_widget.py`
+  passes the same `VoiceHostSession` instance to both `spoken_fire=` and
+  `voice_commands=`.
 - **Listen-window fix.** `VoiceWorker`/`RavenSpokenFireSource` currently call
   `audio.start()` immediately followed by `audio.stop()` — invisible in
   M3b's tests, where `FakeAudioSource` returns a pre-canned buffer regardless
@@ -794,8 +802,16 @@ lock needed, since only one cycle is ever in flight.
   `sleep: Callable[[float], None] = time.sleep` constructor parameter; a
   real wait is inserted between `start()` and `stop()` only when
   `listen_window_s > 0`. The `0.0` default is fully backward-compatible —
-  existing M3b tests need no changes. Only `VoiceHostSession` passes a real
-  window (e.g. `3.0`s) when constructing them for actual host use.
+  existing M3b tests need no changes. In the implementation, `VoiceHostSession`
+  does not pass a real window into either class: it performs its own timed
+  capture directly (`audio.start()` / `sleep(listen_window_s)` / `audio.stop()`
+  / `backend.transcribe()`, once per cycle) and calls `check_result`/
+  `dispatch_result` directly against the shared result, following directly
+  from the one-capture-per-cycle design above. `listen_window_s`/`sleep` on
+  `VoiceWorker`/`RavenSpokenFireSource` therefore remain default-`0.0`/unused
+  in today's production path — kept on those two classes only for any future
+  or test caller that uses `record_and_dispatch`/`record_and_check` directly
+  (final whole-branch review, M2).
 - **`DoomHostWidget` injection seam.** `DoomHostWidget.__init__` gains an
   optional injected `voice_session`/`voice_session_factory` parameter,
   matching the existing `ipc_server`/`input_pipeline` injection pattern —
