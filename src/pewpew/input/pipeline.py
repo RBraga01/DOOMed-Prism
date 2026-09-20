@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal, Protocol
 
 from pewpew.input.actions import Action, ActionRouter
 from pewpew.input.fire import FireArbiter, NullSpokenFireSource, SpokenFireSource
 from pewpew.input.gaze import GazeStick, GazeVectorFilter
 from pewpew.input.source import InputSource
 from pewpew.ipc.protocol import Message
+
+
+@dataclass(frozen=True)
+class RouterCall:
+    """Structurally identical to pewpew.voice.host_session.RouterCall --
+    defined here too so pewpew.input never depends on pewpew.voice, the same
+    way SpokenFireSource is a protocol rather than a concrete voice import.
+    """
+
+    kind: Literal["pulse", "discrete"]
+    action: Action
+
+
+class VoiceCommandSource(Protocol):
+    def drain_commands(self) -> list[RouterCall]: ...
 
 
 class InputPipeline:
@@ -19,6 +36,7 @@ class InputPipeline:
         *,
         surface: tuple[int, int] | None = None,
         spoken_fire: SpokenFireSource | None = None,
+        voice_commands: VoiceCommandSource | None = None,
     ) -> None:
         self._source = source
         if surface is None:
@@ -30,6 +48,7 @@ class InputPipeline:
         self._router = ActionRouter(self._guarded_send)
         self._send = send
         self._spoken = spoken_fire or NullSpokenFireSource()
+        self._voice_commands = voice_commands
         self.paused = False
 
     def _guarded_send(self, message: Message) -> None:
@@ -54,6 +73,12 @@ class InputPipeline:
             self._router.pulse(Action.FIRE)
         if sample.pause_edge:
             self.toggle_pause()
+        if self._voice_commands is not None:
+            for call in self._voice_commands.drain_commands():
+                if call.kind == "pulse":
+                    self._router.pulse(call.action)
+                else:
+                    self._router.discrete(call.action)
 
     def toggle_pause(self) -> None:
         self._router.discrete(Action.PAUSE)

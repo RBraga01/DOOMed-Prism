@@ -306,3 +306,14 @@ def test_a_late_result_after_close_is_discarded_and_never_enqueued() -> None:
 def test_constructing_a_session_never_starts_a_thread() -> None:
     session = VoiceHostSession(FakeAudioSource(b"clip"), FakeAsrBackend())
     assert session._thread is None
+
+
+def test_voice_router_call_matches_the_pipeline_protocol_shape() -> None:
+    from pewpew.input.pipeline import RouterCall as PipelineRouterCall
+    from pewpew.voice.host_session import RouterCall as VoiceRouterCall
+    from pewpew.input.actions import Action
+
+    voice_call = VoiceRouterCall("discrete", Action.PAUSE)
+    pipeline_call = PipelineRouterCall(voice_call.kind, voice_call.action)
+
+    assert pipeline_call == PipelineRouterCall("discrete", Action.PAUSE)
