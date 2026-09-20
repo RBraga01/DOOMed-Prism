@@ -191,7 +191,11 @@ else:
                     self._pipeline.toggle_pause()
                 if self._pipeline is not None:
                     self._pipeline.release_all()
-                if self._voice_session is not None:
+                if (
+                    self._voice_session is not None
+                    and self._server is not None
+                    and self._server.is_connected
+                ):
                     self._voice_session.resume()
                 self._sync_pause_overlay()
                 self._timer.start()

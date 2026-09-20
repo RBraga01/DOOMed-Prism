@@ -550,7 +550,11 @@ def test_voice_session_starts_once_ipc_first_connects(qtbot) -> None:
 
 
 def test_voice_session_suspends_on_hide_and_resumes_on_reshow(qtbot) -> None:
-    host, _, _, _, voice = _voice_ipc_host(qtbot)
+    # I2: resume() is gated on the IPC connection actually being up (Fix 3),
+    # so this real-world path -- host shown, IPC connected, hide, re-show --
+    # must set server.is_connected True for resume() to fire at all.
+    host, _, _, server, voice = _voice_ipc_host(qtbot)
+    server.is_connected = True
     host.show()
 
     host.hide()
@@ -567,6 +571,29 @@ def test_voice_session_suspends_on_ipc_disconnect(qtbot) -> None:
     host._on_ipc_disconnect()
 
     assert voice.suspend_calls == 1
+
+
+def test_reshow_after_ipc_disconnect_does_not_resume_voice(qtbot) -> None:
+    """I2: after _on_ipc_disconnect (which suspends voice and closes the
+    server, but neither sets _shutdown_requested nor clears _started), a
+    subsequent hide -> re-show must NOT resume voice -- the connection it
+    would resume against is already dead, so resuming would leave the
+    microphone and cloud ASR running indefinitely with every result
+    silently discarded."""
+    host, _, _, server, voice = _voice_ipc_host(qtbot)
+    server.is_connected = True
+    host.show()
+
+    # In the real IpcServer, the socket-level disconnect flips is_connected
+    # to False before on_disconnect (-> _on_ipc_disconnect) ever fires --
+    # the fake server doesn't do that automatically, so it's set explicitly
+    # here to match.
+    server.is_connected = False
+    host._on_ipc_disconnect()
+    host.hide()
+    host.show()
+
+    assert voice.resume_calls == 0
 
 
 def test_voice_session_suspends_when_the_engine_dies(qtbot) -> None:
