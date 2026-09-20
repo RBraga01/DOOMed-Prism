@@ -33,10 +33,20 @@ class _QueuedRouterProxy:
     calls as RouterCalls on a bounded, non-blocking queue instead of
     dispatching immediately. Drained by VoiceHostSession.drain_commands(),
     which InputPipeline.tick() replays onto the real, private ActionRouter.
+
+    Each entry is stamped with the epoch live at the moment it was queued
+    (self.epoch, a plain int VoiceHostSession keeps in sync with its own
+    _epoch -- see _set_epoch). drain() runs on the Qt thread, after the
+    fact, and silently discards any entry whose stamp no longer matches:
+    that is the epoch mechanism's real enforcement point, not the write
+    itself, so no lock is needed -- a bare int attribute read/write is
+    atomic under the GIL. See spec R16 and the final whole-branch review's
+    Fix 2 (supersedes I1 and the parked Task-3 finding).
     """
 
     def __init__(self, maxsize: int = _ROUTER_QUEUE_MAXSIZE) -> None:
-        self._queue: queue.Queue[RouterCall] = queue.Queue(maxsize=maxsize)
+        self._queue: queue.Queue[tuple[int, RouterCall]] = queue.Queue(maxsize=maxsize)
+        self.epoch = 0
 
     def pulse(self, action: Action) -> None:
         self._put(RouterCall("pulse", action))
@@ -46,7 +56,7 @@ class _QueuedRouterProxy:
 
     def _put(self, call: RouterCall) -> None:
         try:
-            self._queue.put_nowait(call)
+            self._queue.put_nowait((self.epoch, call))
         except queue.Full:
             # A full queue means the Qt tick isn't draining -- a deeper
             # problem than voice. Drop rather than block the capture thread
@@ -57,9 +67,12 @@ class _QueuedRouterProxy:
         calls: list[RouterCall] = []
         while True:
             try:
-                calls.append(self._queue.get_nowait())
+                stamped_epoch, call = self._queue.get_nowait()
             except queue.Empty:
                 break
+            if stamped_epoch == self.epoch:
+                calls.append(call)
+            # else: produced under a superseded epoch -- discard, not requeue.
         return calls
 
     def clear(self) -> None:
@@ -71,22 +84,27 @@ class _QueuedFireEdge:
     thread as InputPipeline's spoken_fire= source. 1-slot, non-blocking,
     coalescing -- a second edge before the first is drained changes nothing
     observable, so it's simply dropped rather than queued or blocking.
+
+    Stamped with self.epoch the same way _QueuedRouterProxy is -- see that
+    class's docstring for the mechanism.
     """
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[bool] = queue.Queue(maxsize=1)
+        self._queue: queue.Queue[tuple[int, bool]] = queue.Queue(maxsize=1)
+        self.epoch = 0
 
     def set(self) -> None:
         try:
-            self._queue.put_nowait(True)
+            self._queue.put_nowait((self.epoch, True))
         except queue.Full:
             pass
 
     def spoken_fire_edge(self) -> bool:
         try:
-            return self._queue.get_nowait()
+            stamped_epoch, _ = self._queue.get_nowait()
         except queue.Empty:
             return False
+        return stamped_epoch == self.epoch
 
     def clear(self) -> None:
         try:
@@ -149,12 +167,20 @@ class VoiceHostSession:
 
     # -- lifecycle --
 
+    def _set_epoch(self, value: int) -> None:
+        # The single place self._epoch, self._router_proxy.epoch and
+        # self._fire_edge.epoch are written, so the three copies can never
+        # drift out of sync.
+        self._epoch = value
+        self._router_proxy.epoch = value
+        self._fire_edge.epoch = value
+
     def start(self) -> None:
         if self._closed:
             raise RuntimeError("VoiceHostSession is closed and cannot be restarted")
         if self._thread is not None:
             return
-        self._epoch += 1
+        self._set_epoch(self._epoch + 1)
         self._suspended.clear()
         self._stop_event.clear()
         self._thread = self._thread_factory(self._loop)
@@ -162,20 +188,20 @@ class VoiceHostSession:
 
     def suspend(self) -> None:
         self._suspended.set()
-        self._epoch += 1
+        self._set_epoch(self._epoch + 1)
         self._router_proxy.clear()
         self._fire_edge.clear()
 
     def resume(self) -> None:
         if self._closed:
             raise RuntimeError("VoiceHostSession is closed and cannot be resumed")
-        self._epoch += 1
+        self._set_epoch(self._epoch + 1)
         self._suspended.clear()
 
     def close(self, timeout_s: float = _DEFAULT_CLOSE_TIMEOUT_S) -> None:
         self._closed = True
         self._suspended.set()
-        self._epoch += 1
+        self._set_epoch(self._epoch + 1)
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=timeout_s)
@@ -192,14 +218,20 @@ class VoiceHostSession:
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
+            epoch = self._epoch  # snapshot FIRST: see I1 in the final review --
+            # suspend()/close() bump the epoch only after setting the suspended
+            # flag, so a snapshot taken before the flag check is race-free in
+            # both interleavings; taken after it, a suspend() landing in the
+            # gap would be captured post-bump, defeating the discard below.
             if self._suspended.is_set() or self.disabled:
                 self._stop_event.wait(_IDLE_POLL_S)
                 continue
-            self._run_once()
+            self._run_once(epoch_at_start=epoch)
 
-    def _run_once(self, now: float | None = None) -> None:
+    def _run_once(self, now: float | None = None, *, epoch_at_start: int | None = None) -> None:
         now = self._clock() if now is None else now
-        epoch_at_start = self._epoch
+        if epoch_at_start is None:
+            epoch_at_start = self._epoch
         try:
             self._audio.start()
             if self._listen_window_s > 0:
@@ -211,7 +243,18 @@ class VoiceHostSession:
             self._on_failure("command")
             return
         if epoch_at_start != self._epoch:
-            return  # suspend/resume/close happened mid-capture -- discard, not a failure
+            return  # suspend/resume/close happened before or during capture -- discard, not a failure
+        # Pin both queues to the epoch THIS cycle was produced under. A
+        # suspend() landing between here and the actual queue writes inside
+        # check_result/dispatch_result below (the narrower, previously-parked
+        # gap) will still bump self._epoch and re-stamp the proxies via
+        # _set_epoch -- but re-affirming epoch_at_start here first means any
+        # write that manages to land before that bump is stamped correctly
+        # stale, not with whatever epoch happens to be live at that instant.
+        # Either way, drain()/spoken_fire_edge() reject it once epoch has
+        # moved on -- no lock, no reach into VoiceWorker/RavenSpokenFireSource.
+        self._router_proxy.epoch = epoch_at_start
+        self._fire_edge.epoch = epoch_at_start
         consumed = False
         try:
             consumed = self._fire.check_result(result, now)

@@ -179,6 +179,83 @@ def test_resume_after_suspend_allows_a_fresh_cycle_to_dispatch() -> None:
     assert session.drain_commands() == [RouterCall("discrete", Action.PAUSE)]
 
 
+def test_a_suspend_landing_between_the_suspended_check_and_the_epoch_snapshot_still_discards() -> None:
+    # I1: the old _loop read self._suspended.is_set() BEFORE snapshotting
+    # self._epoch, so a suspend() landing entirely in that gap produced a
+    # capture performed while suspended but delivered with a matching
+    # (post-bump) epoch -- the discard check never fired. This replicates
+    # one iteration of the reordered _loop body directly (snapshot first,
+    # per Fix 2's step 4), with a fake _suspended whose is_set() triggers
+    # suspend() as a side effect on its way to returning False -- the exact
+    # interleaving the old ordering was vulnerable to.
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+
+    class _SuspendsDuringTheCheck:
+        def is_set(self) -> bool:
+            session.suspend()
+            return False
+
+        def set(self) -> None:
+            pass  # suspend() itself calls self._suspended.set()
+
+    session._suspended = _SuspendsDuringTheCheck()  # type: ignore[assignment]
+
+    epoch = session._epoch  # the reordered _loop snapshots FIRST, before the check
+    assert not (session._suspended.is_set() or session.disabled)
+    session._run_once(epoch_at_start=epoch)
+
+    assert session.drain_commands() == []
+    assert session.spoken_fire_edge() is False
+
+
+def test_a_suspend_landing_between_the_epoch_check_and_the_queue_write_is_filtered_at_drain() -> None:
+    # The narrower, previously-parked Task-3 gap: even with a correctly
+    # snapshotted epoch_at_start, suspend() can still land between
+    # _run_once's post-transcribe epoch check and the actual queue write
+    # inside dispatch_result. The entry gets written -- stamped with
+    # whatever epoch is live at that instant -- but it can never outrun a
+    # session that has since moved on: resume() (which does NOT clear the
+    # queues -- M1 was deliberately skipped as redundant) bumps the epoch
+    # again, and the stale stamp fails to match at the next real drain()
+    # exactly the way it would after a real hide/re-show cycle, where ticks
+    # (and therefore drains) don't resume until resume() has already run.
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "weapon one")])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    original_dispatch = session._worker.dispatch_result
+
+    def suspend_lands_before_the_enqueue(result) -> None:
+        session.suspend()  # after the epoch check (already passed), before the write
+        original_dispatch(result)
+
+    session._worker.dispatch_result = suspend_lands_before_the_enqueue  # type: ignore[assignment]
+
+    session._run_once(0.0)
+    session.resume()  # the next real lifecycle step in any hide/re-show cycle
+
+    assert session.drain_commands() == []
+    assert session.spoken_fire_edge() is False
+
+
+def test_lifecycle_transitions_keep_the_proxy_and_fire_edge_epochs_in_sync() -> None:
+    session = VoiceHostSession(FakeAudioSource(b"clip"), FakeAsrBackend(), sleep=lambda s: None)
+
+    def _synced() -> bool:
+        return (
+            session._epoch == session._router_proxy.epoch == session._fire_edge.epoch
+        )
+
+    assert _synced()
+    session.start()
+    assert _synced() and session._epoch == 1
+    session.suspend()
+    assert _synced() and session._epoch == 2
+    session.resume()
+    assert _synced() and session._epoch == 3
+    session.close()
+    assert _synced() and session._epoch == 4
+
+
 def test_fire_path_failures_do_not_reset_the_command_path_counter() -> None:
     # The superseded shared-counter design let frequent fire successes reset
     # the counter moments before a persistently failing command step, making
