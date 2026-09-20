@@ -37,11 +37,22 @@ class _QueuedRouterProxy:
     Each entry is stamped with the epoch live at the moment it was queued
     (self.epoch, a plain int VoiceHostSession keeps in sync with its own
     _epoch -- see _set_epoch). drain() runs on the Qt thread, after the
-    fact, and silently discards any entry whose stamp no longer matches:
-    that is the epoch mechanism's real enforcement point, not the write
-    itself, so no lock is needed -- a bare int attribute read/write is
-    atomic under the GIL. See spec R16 and the final whole-branch review's
-    Fix 2 (supersedes I1 and the parked Task-3 finding).
+    fact, and discards any entry whose stamp no longer matches: that is
+    the epoch mechanism's real enforcement point, not the write itself,
+    so no lock is needed -- a bare int attribute read/write is atomic
+    under the GIL. See spec R16 and the final whole-branch review's Fix 2
+    (supersedes I1 and the parked Task-3 finding).
+
+    Precise guarantee, not an overclaim: a suspend() landing between
+    _run_once's epoch check and this proxy's own write can, in one narrow
+    interleaving, still write an entry that an IMMEDIATE bare drain() would
+    fail to catch (the write picks up whatever epoch happens to be live at
+    that instant). The entry is guaranteed filtered once ANY further
+    lifecycle transition (resume(), another suspend(), close()) has bumped
+    the epoch again before the next real drain() -- which every actual
+    DoomHostWidget call site ensures, directly or via the _on_tick
+    re-affirming-suspend hardening for the one pathway (_on_ipc_disconnect)
+    that does not otherwise stop ticking before the next resume().
     """
 
     def __init__(self, maxsize: int = _ROUTER_QUEUE_MAXSIZE) -> None:

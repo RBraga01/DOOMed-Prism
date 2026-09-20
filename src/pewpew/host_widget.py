@@ -284,6 +284,25 @@ else:
                     self._cleanup_after_startup_failure()
                     raise RuntimeError("engine did not export frames")
                 return
+            if (
+                self._voice_session is not None
+                and self._server is not None
+                and self._ipc_ever_connected
+                and not self._server.is_connected
+            ):
+                # Final-review re-review hardening: _on_ipc_disconnect() already
+                # suspends voice, but does not stop this timer (the engine child
+                # may still be alive, and other _on_tick checks below still need
+                # to run). A suspend() landing mid-capture can, in one narrow
+                # interleaving, leave a queue entry stamped with an epoch that
+                # only a LATER epoch bump invalidates (see host_session.py's
+                # epoch-stamping docstring) -- hideEvent/engine-death close that
+                # window by halting ticks entirely until the next resume();
+                # since this path keeps ticking, re-affirming suspend() here
+                # every tick while disconnected bumps the epoch again before
+                # any drain below, shrinking the exposure to at most one tick
+                # (~16ms) instead of "until the user manually hides and re-shows".
+                self._voice_session.suspend()
             if self._pipeline is not None:
                 self._pipeline.tick(self._clock())
             if (

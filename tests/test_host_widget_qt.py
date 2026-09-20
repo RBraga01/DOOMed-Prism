@@ -596,6 +596,32 @@ def test_reshow_after_ipc_disconnect_does_not_resume_voice(qtbot) -> None:
     assert voice.resume_calls == 0
 
 
+def test_on_tick_re_affirms_suspend_every_tick_while_disconnected(qtbot) -> None:
+    """Final-review re-review hardening: _on_ipc_disconnect() suspends voice
+    once but does not stop the timer, so ticks (and drains) continue against
+    a dead link. A suspend() landing mid-capture can, in one narrow
+    interleaving, leave one queue entry that an immediate drain wouldn't
+    filter (see host_session.py's epoch-stamping docstring) -- re-affirming
+    suspend() every tick while disconnected bumps the epoch again before any
+    drain, shrinking exposure to at most one tick instead of until the next
+    manual hide/show."""
+    reader = _Reader()
+    host, _, reader, server, voice = _voice_ipc_host(qtbot, reader=reader)
+    server.is_connected = True
+    host.show()
+    reader.try_open()
+    reader.set_frame(counter=1, byte=0x20)
+    host._on_tick()  # latches _ipc_ever_connected = True
+
+    server.is_connected = False
+    host._on_ipc_disconnect()
+    before = voice.suspend_calls
+    host._on_tick()
+    host._on_tick()
+
+    assert voice.suspend_calls == before + 2  # once per tick while disconnected
+
+
 def test_voice_session_suspends_when_the_engine_dies(qtbot) -> None:
     reader = _Reader()
     host, engine, reader, _, voice = _voice_ipc_host(qtbot, reader=reader)
