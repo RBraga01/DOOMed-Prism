@@ -281,12 +281,16 @@ class VoiceHostSession:
             self._on_success("fire")
         except Exception:
             self._on_failure("fire")
+        if self._fire.disabled:
+            self.disabled = True
         if not consumed:
             try:
                 self._worker.dispatch_result(result)
                 self._on_success("command")
             except Exception:
                 self._on_failure("command")
+            if self._worker.disabled:
+                self.disabled = True
         if self._fire.spoken_fire_edge():
             self._fire_edge.set()
 

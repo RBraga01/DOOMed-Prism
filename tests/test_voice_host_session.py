@@ -365,6 +365,34 @@ def test_a_capture_failure_counts_against_both_paths() -> None:
     assert session.disabled is True
 
 
+def test_a_terminal_command_worker_disables_the_session_and_stops_further_captures() -> None:
+    from pewpew.voice.worker import _LOCAL_ERROR_DISABLE_THRESHOLD
+
+    backend = FakeAsrBackend(
+        [AsrResult(AsrStatus.LOCAL_ERROR)] * (_LOCAL_ERROR_DISABLE_THRESHOLD + 2)
+    )
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+
+    for _ in range(_LOCAL_ERROR_DISABLE_THRESHOLD):
+        session._run_once(0.0)
+
+    assert session._worker.disabled is True
+    assert session.disabled is True
+    calls_before = len(backend.calls)
+
+    # Prove captures actually stop, not just that a flag flips: start the
+    # real background thread now that the session is already disabled (the
+    # backend still has 2 scripted results left, so if _loop's disabled
+    # guard were missing or the flag never propagated, the thread would
+    # capture again and consume them). Matches the style of
+    # test_a_real_thread_can_be_started_and_closed.
+    session.start()
+    time.sleep(0.3)  # several _IDLE_POLL_S ticks' worth of opportunity to (wrongly) capture
+    session.close(timeout_s=2.0)
+
+    assert len(backend.calls) == calls_before  # no further capture happened
+
+
 def test_a_real_thread_can_be_started_and_closed() -> None:
     backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")] * 50)
     session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
