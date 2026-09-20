@@ -75,7 +75,15 @@ class InputPipeline:
             self.toggle_pause()
         if self._voice_commands is not None:
             for call in self._voice_commands.drain_commands():
-                if call.kind == "pulse":
+                if call.action is Action.PAUSE and call.kind == "discrete":
+                    # A voice PAUSE must flip self.paused too, or hideEvent's
+                    # stale read of it sends a second DISCRETE PAUSE that
+                    # un-pauses the game while the host is hidden. Every
+                    # other producer of Action.PAUSE already goes through
+                    # toggle_pause() (see sample.pause_edge above); a voice
+                    # PAUSE is not an exception to that rule.
+                    self.toggle_pause()
+                elif call.kind == "pulse":
                     self._router.pulse(call.action)
                 else:
                     self._router.discrete(call.action)

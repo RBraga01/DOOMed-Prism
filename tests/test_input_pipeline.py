@@ -189,6 +189,20 @@ def test_no_voice_commands_source_is_a_noop() -> None:
     assert sent == []
 
 
+def test_voice_discrete_pause_routes_through_toggle_pause_keeping_paused_truthful() -> None:
+    # C1 regression: a voice PAUSE must flip pipe.paused, not just replay
+    # the router message, or hideEvent's stale read of paused sends a
+    # second DISCRETE PAUSE that un-pauses the game while hidden.
+    voice = _FakeVoiceCommandSource()
+    voice.queue(RouterCall("discrete", Action.PAUSE))
+    pipe, sent = _pipe([InputSample((320, 240), False, False, False)], voice_commands=voice)
+
+    pipe.tick(now=0.0)
+
+    assert pipe.paused is True
+    assert sent.count(Message.discrete(int(Action.PAUSE))) == 1
+
+
 def test_multiple_queued_calls_all_drain_in_order() -> None:
     voice = _FakeVoiceCommandSource()
     voice.queue(RouterCall("discrete", Action.MENU_UP))

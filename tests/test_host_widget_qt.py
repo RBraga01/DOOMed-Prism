@@ -582,6 +582,35 @@ def test_voice_session_suspends_when_the_engine_dies(qtbot) -> None:
     assert voice.suspend_calls == 1
 
 
+def test_voice_pause_then_hide_sends_no_second_discrete_pause(qtbot) -> None:
+    """C1: a voice-drained PAUSE must flip InputPipeline.paused (via
+    toggle_pause()), so hideEvent's already-paused branch is taken and no
+    second DISCRETE PAUSE reaches the wire -- the exact inversion the final
+    whole-branch review traced end to end."""
+    from pewpew.input.actions import Action
+    from pewpew.voice.host_session import RouterCall
+
+    reader = _Reader()
+    host, engine, reader, server, voice = _voice_ipc_host(qtbot, reader=reader)
+    host.show()
+    reader.try_open()
+    reader.set_frame(counter=1, byte=0x20)
+    server.is_connected = True
+    host._on_tick()  # latches _ipc_ever_connected, starts the voice session
+
+    voice.drain_commands = lambda: [RouterCall("discrete", Action.PAUSE)]
+    host._on_tick()  # pipeline.tick() drains the voice PAUSE
+    voice.drain_commands = lambda: []  # don't re-queue it on later ticks
+
+    assert host._pipeline.paused is True
+    pause_count_before = sum(1 for m in server.sent if getattr(m, "code", None) == 20)
+
+    host.hide()
+
+    pause_count_after = sum(1 for m in server.sent if getattr(m, "code", None) == 20)
+    assert pause_count_after == pause_count_before  # hide sent NO new DISCRETE PAUSE
+
+
 def test_cleanup_closes_voice_before_pipeline_server_reader_engine(qtbot) -> None:
     order: list[str] = []
     engine = _Engine()
