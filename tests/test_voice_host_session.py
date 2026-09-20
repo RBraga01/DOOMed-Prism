@@ -111,13 +111,35 @@ def test_run_once_dispatches_a_command_the_old_design_would_have_lost() -> None:
 
 
 def test_run_once_gives_fire_precedence_over_command() -> None:
+    # I3: "pew pew" isn't in the command grammar's _PHRASES at all, so
+    # asserting drain_commands() == [] is satisfied whether or not
+    # dispatch_result was actually skipped -- vacuous. Spy on the
+    # collaborator directly instead: this fails immediately if the
+    # `if not consumed:` guard in _run_once were ever removed.
     backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pew pew")])
     session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    calls = []
+    session._worker.dispatch_result = calls.append
 
     session._run_once(0.0)
 
     assert session.spoken_fire_edge() is True
-    assert session.drain_commands() == []  # never tried as a command
+    assert calls == []  # fails immediately if `if not consumed:` were removed
+
+
+def test_run_once_dispatches_the_same_result_object_when_fire_does_not_consume_it() -> None:
+    # The symmetric positive case, and the revision note's core requirement:
+    # the SAME AsrResult object tried against fire is what reaches the
+    # command grammar -- not a re-capture.
+    result = AsrResult(AsrStatus.TRANSCRIPT, "weapon one")
+    backend = FakeAsrBackend([result])
+    session = VoiceHostSession(FakeAudioSource(b"clip"), backend, sleep=lambda s: None)
+    calls = []
+    session._worker.dispatch_result = calls.append
+
+    session._run_once(0.0)
+
+    assert calls == [result]  # the SAME object, not a re-capture
 
 
 def test_run_once_tries_command_only_when_fire_did_not_consume_the_result() -> None:
