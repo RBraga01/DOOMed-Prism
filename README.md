@@ -50,9 +50,18 @@ smoke natively on `ubuntu-24.04-arm` (aarch64) alongside x86_64; Raven separatel
 compiled this repository directly on the physical Prism and ran it, with no
 device-specific changes.
 
-**Still outstanding:** this project's own controlled, reproducible *on-glasses*
-validation (distinct from Raven's external demonstration above). The simulator is
-an optical preview, not the device.
+**Milestone 3b — voice: implemented, manual gate pending.** The closed
+command grammar, spoken **"pew pew"** fire path, single microphone/ASR session,
+and host lifecycle integration are implemented. Automated tests and CI pass.
+The Simulator-microphone end-to-end record remains **PENDING** in
+[`docs/validation/milestone-3b-host-integration.md`](docs/validation/milestone-3b-host-integration.md).
+
+**Still outstanding:** the Simulator-microphone manual gate and this project's
+own controlled, reproducible *on-glasses* validation (distinct from Raven's
+external demonstration above). The physical gate includes microphone
+entitlement, ASR latency/accuracy, CPU/RAM/thermal impact, and confirmation
+that the Raven app is the only visible surface. The simulator is an optical
+preview, not the device.
 
 ## What comes next
 
@@ -65,13 +74,17 @@ Simulator, not just watchable.
   boundary. Tested and gate-passed in the Raven Simulator on Windows; on-glasses
   interaction validation remains open.
 - **Double blink** as a deliberate action — probably `FIRE`. Not yet built.
-- **Voice** for menus and weapon switching. Not yet built.
-- A spoken **"pew pew"** as a fire command. This one is not a joke; it is a
-  design goal.
+- **Voice** for menus and weapon switching — **implemented (Milestone 3b)**.
+  The software gate and host integration are complete; manual end-to-end
+  confirmation with the Simulator microphone remains pending.
+- A spoken **"pew pew"** as a fire command — **implemented (Milestone 3b)**,
+  with the same manual Simulator-microphone gate still open.
 
-Milestone 3a delivered the input core and the IPC boundary. Voice — spoken
-menu/weapon commands and a spoken **"pew pew"** — ships in Milestone 3b, after
-an offline‑speech‑library licence review.
+Milestone 3a delivered the input core and IPC boundary. Milestone 3b adds the
+voice command grammar, spoken-fire arbitration, and the host session that owns
+capture, transcription, lifecycle, and queue handoff. The current Raven
+`OpenAiHelper` transcription path is cloud-based; this repository does not
+claim offline or on-device speech recognition.
 
 ## How it works
 
