@@ -4,17 +4,32 @@ from __future__ import annotations
 
 from fakes.fake_fire import FakeSpokenFireSource
 from fakes.fake_input import FakeInputSource
-from pewpew.input.actions import MOVE_MAGNITUDE_SCALE, TURN_MAX_MOUSE_DELTA
-from pewpew.input.pipeline import InputPipeline
+from pewpew.input.actions import MOVE_MAGNITUDE_SCALE, TURN_MAX_MOUSE_DELTA, Action
+from pewpew.input.pipeline import InputPipeline, RouterCall
 from pewpew.input.source import InputSample
 from pewpew.ipc.protocol import Message, MessageType
 
 
-def _pipe(samples, *, spoken_fire=None, surface=None):
+class _FakeVoiceCommandSource:
+    def __init__(self) -> None:
+        self._pending: list[RouterCall] = []
+
+    def queue(self, call: RouterCall) -> None:
+        self._pending.append(call)
+
+    def drain_commands(self) -> list[RouterCall]:
+        pending, self._pending = self._pending, []
+        return pending
+
+
+def _pipe(samples, *, spoken_fire=None, surface=None, voice_commands=None):
     src = FakeInputSource(list(samples))
     sent: list[Message] = []
     return (
-        InputPipeline(src, sent.append, spoken_fire=spoken_fire, surface=surface),
+        InputPipeline(
+            src, sent.append, spoken_fire=spoken_fire, surface=surface,
+            voice_commands=voice_commands,
+        ),
         sent,
     )
 
@@ -146,3 +161,57 @@ def test_a_raising_send_does_not_propagate_out_of_tick() -> None:
     for i in range(6):
         pipe.tick(now=i)  # must not raise
     assert calls["n"] > 2
+
+
+def test_voice_commands_source_drains_a_discrete_call_onto_the_router() -> None:
+    voice = _FakeVoiceCommandSource()
+    voice.queue(RouterCall("discrete", Action.PAUSE))
+    pipe, sent = _pipe([InputSample((320, 240), False, False, False)], voice_commands=voice)
+
+    pipe.tick(now=0.0)
+
+    assert Message.discrete(int(Action.PAUSE)) in sent
+
+
+def test_voice_commands_source_drains_a_pulse_call_onto_the_router() -> None:
+    voice = _FakeVoiceCommandSource()
+    voice.queue(RouterCall("pulse", Action.USE))
+    pipe, sent = _pipe([InputSample((320, 240), False, False, False)], voice_commands=voice)
+
+    pipe.tick(now=0.0)
+
+    assert Message.pulse(int(Action.USE)) in sent
+
+
+def test_no_voice_commands_source_is_a_noop() -> None:
+    pipe, sent = _pipe([InputSample((320, 240), False, False, False)])
+    pipe.tick(now=0.0)  # must not raise with voice_commands left at its default None
+    assert sent == []
+
+
+def test_voice_discrete_pause_routes_through_toggle_pause_keeping_paused_truthful() -> None:
+    # C1 regression: a voice PAUSE must flip pipe.paused, not just replay
+    # the router message, or hideEvent's stale read of paused sends a
+    # second DISCRETE PAUSE that un-pauses the game while hidden.
+    voice = _FakeVoiceCommandSource()
+    voice.queue(RouterCall("discrete", Action.PAUSE))
+    pipe, sent = _pipe([InputSample((320, 240), False, False, False)], voice_commands=voice)
+
+    pipe.tick(now=0.0)
+
+    assert pipe.paused is True
+    assert sent.count(Message.discrete(int(Action.PAUSE))) == 1
+
+
+def test_multiple_queued_calls_all_drain_in_order() -> None:
+    voice = _FakeVoiceCommandSource()
+    voice.queue(RouterCall("discrete", Action.MENU_UP))
+    voice.queue(RouterCall("discrete", Action.MENU_CONFIRM))
+    pipe, sent = _pipe([InputSample((320, 240), False, False, False)], voice_commands=voice)
+
+    pipe.tick(now=0.0)
+
+    assert sent == [
+        Message.discrete(int(Action.MENU_UP)),
+        Message.discrete(int(Action.MENU_CONFIRM)),
+    ]

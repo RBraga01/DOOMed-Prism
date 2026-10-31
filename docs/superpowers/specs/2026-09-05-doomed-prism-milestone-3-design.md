@@ -1,6 +1,9 @@
 # DOOMed Prism — Milestone 3 Design: Input and the IPC Boundary
 
-Date: 2026-09-05 (amended 2026-09-07 — R14, radial analog stick)
+Date: 2026-09-05 (amended 2026-09-07 — R14, radial analog stick; amended
+2026-09-13 — R15, M3b ASR direction; amended 2026-09-19 — R16, M3b host
+integration; R16 revised 2026-09-20 after a request-changes review — shared
+capture/dispatch, session lifecycle, per-path failure counters)
 Status: Plan 3a implemented on `feature/doomed-prism-m3` and CI-green; the
 Milestone 3a manual decision gate was run and surfaced three input-feel
 findings (backward unreachable, forward "cut" when turning, forward speed
@@ -649,6 +652,298 @@ grammar (not just fire), `AsrBackend` is the seam: implement
 in — no change to `CommandGrammar`, `VoiceWorker`, or `ActionRouter`. If Raven
 ships local models behind a different function shape than promised, only
 `RavenAiHelperBackend` changes.
+
+---
+
+### R16 — M3b host integration: wiring, mic-session ownership, and threading (amendment, 2026-09-19; revised 2026-09-20 after review)
+
+Supersedes: R15's "no change to `pipeline.py`'s consumer side" line — that
+was an M3b-branch task constraint (the software-gate plan's task list
+forbade touching `pipeline.py`), not a durable architectural rule. This
+ruling extends `InputPipeline` in exactly the same additive, optional-
+parameter shape its existing `spoken_fire` constructor argument already
+established, and changes no existing method's behavior.
+Amends: closes the host-wiring gap the M3b final whole-branch review
+explicitly deferred (Important 5 and 7 there), which
+`milestone-3b-result.md`'s "Known limitations / deferred" section already
+named as follow-up work, not a defect in the merged M3b software gate.
+
+**Revision note (2026-09-20).** The first draft of this ruling ran
+`RavenSpokenFireSource` and `VoiceWorker` as two independent capture-and-
+transcribe cycles taking turns on one thread. Review caught that this loses
+commands: a spoken "pause" during a fire-check cycle is captured,
+transcribed, checked only against "pew pew", and discarded — the command
+never reaches `VoiceWorker` at all, and vice versa for a spoken "pew pew"
+landing in a command-check cycle. It also made two separate cloud calls in
+some cycles instead of one. The fix below (a single shared capture per
+cycle) replaces that design; the review's other findings — session
+lifecycle, per-path failure counters, startup/shutdown ordering, and two
+wording corrections — are folded in below too. The single-thread,
+single-mic-owner, queue-to-private-router architecture itself was confirmed
+correct and is unchanged.
+
+**What this adds.** `VoiceWorker` and `RavenSpokenFireSource` (both shipped,
+tested, and merged in M3b) are constructed and driven from the running
+application for the first time. Problems this must solve: (1) both classes
+call `AsrBackend.transcribe()` synchronously — a real cloud round trip — and
+calling either inline from the 60fps Qt tick would freeze rendering and
+gaze/click for the call's full duration; (2) wiring both to a real
+microphone must not open two independent capture sessions on one physical
+device, and `VoiceWorker` calling `ActionRouter.discrete()`/`.pulse()`
+directly from a background thread would race the Qt main thread's own use
+of the same router every tick; (3) a person says one phrase at a time —
+capturing and transcribing it once must be enough to try it against *both*
+the fire keyword and the command grammar, or whichever classifier isn't
+listening that cycle loses it; (4) hiding the host must not leave a
+producer thread silently generating actions nobody consumes, whose stale
+results replay when the host is shown again.
+
+**Architecture.** A new `VoiceHostSession` (in `pewpew.voice`, no Qt import)
+owns the *one* real `AudioSource`, the *one* real `AsrBackend`, and a single
+background `threading.Thread`. Every loop pass does exactly **one**
+capture-and-transcribe — one `audio.start()`/`sleep(listen_window_s)`/
+`audio.stop()`, one `backend.transcribe(clip)` — producing a single
+`AsrResult` that is handed to **both** classifiers against the same value,
+never re-captured or re-transcribed for the second one. Fire takes
+precedence: `RavenSpokenFireSource` (via the new `check_result` described
+below) examines the result first; only if it did **not** consume the result
+as a fire trigger does `VoiceWorker` (via `dispatch_result`) get a chance to
+match it as a command. This is a single shared cycle, not two independent
+ones on a schedule — there is no longer a separate "how often to check
+commands" interval, since both classifiers now see every cycle's result;
+`VoiceWorker`/`RavenSpokenFireSource`'s own matching, cooldown, and
+crash-isolation logic is otherwise unmodified from M3b. One mic owner, no
+lock needed, since only one cycle is ever in flight.
+
+**Session lifecycle.** `VoiceHostSession` has four states: **created**
+(constructed, thread not started) → **running** (thread active, capturing)
+→ **suspended** (thread alive but not capturing, queues empty) →
+**closed** (terminal; thread stopped and joined). Transitions:
+- `start()`: created → running. Launches the thread for the first time.
+- `suspend()`: running → suspended. Sets an internal flag the loop checks
+  *before* starting its next capture (an already-in-flight capture/transcribe
+  is not interrupted — see the epoch mechanism below for what happens to its
+  result) and immediately, synchronously clears both queues (the fire flag
+  and the command queue), so nothing stale is left for a tick that may not
+  run again for a while. Called from `hideEvent`, on IPC disconnect, and
+  when the engine ends — the same events that already drive
+  `InputPipeline.release_all()` today.
+- `resume()`: suspended → running. Called only once the host, the
+  `InputPipeline`, and the IPC connection are all confirmed ready again
+  (paired with `showEvent`'s existing re-arm logic). Clears the suspend flag;
+  the loop resumes capturing under a new epoch.
+- `close()`: running or suspended → closed, permanently. Sets the stop
+  event, joins the thread (bounded timeout, see Error handling), and marks
+  the session as never resumable. Called once, from `cleanup()`.
+- **Epoch.** An integer counter, incremented on every `suspend()` and every
+  `resume()`. The loop reads the current epoch once at the start of each
+  cycle, before capture begins. After `backend.transcribe()` returns —
+  the one step that cannot be interrupted once started — the loop compares
+  the epoch it captured against the session's *current* epoch; if they
+  differ (a `suspend()`/`resume()`/`close()` happened while this cycle's
+  network call was in flight), the result is discarded unconditionally,
+  before either classifier or queue ever sees it. This is what makes
+  "bounded join is not cancellation" (Error handling, below) safe in
+  practice: the call itself can't be stopped, but its answer, once late,
+  is never acted on.
+
+**Components.**
+- `RouterCall` — a frozen dataclass (`kind: Literal["pulse", "discrete"]`,
+  `action: Action`) recorded instead of an immediate dispatch.
+- A thread-safe router-proxy, implementing only the two methods
+  `VoiceWorker` actually calls (`.discrete(action)`, `.pulse(action)`),
+  backed by a bounded `queue.Queue` (a small fixed `maxsize`, e.g. 8) using
+  non-blocking `put_nowait()`; on `Full`, the new call is silently dropped
+  rather than growing without bound or blocking the capture thread — a full
+  queue means the Qt tick has stopped draining, a deeper problem than voice
+  and not one this queue should paper over by accumulating. `VoiceHostSession`
+  constructs `VoiceWorker` with this proxy in place of the real
+  `ActionRouter` — zero changes to `VoiceWorker` itself beyond the
+  `dispatch_result` split below.
+- A thread-safe `SpokenFireSource`-protocol adapter (`spoken_fire_edge() ->
+  bool`), backed by a 1-slot `queue.Queue`, non-blocking on both ends: the
+  writer's `put_nowait()` on an already-full slot is a no-op (a pending,
+  not-yet-drained edge already means "a fire is due" — coalescing a second
+  one into it changes nothing observable), and the reader's `get_nowait()`
+  returns "no edge" on empty rather than blocking.
+- **Capture/dispatch split, preserving the existing wrappers.**
+  `VoiceWorker` gains `dispatch_result(result: AsrResult) -> None` — the
+  existing match-and-route logic (including the consecutive-`LOCAL_ERROR`
+  counter), unchanged, just no longer doing its own capture. `record_and_
+  dispatch(now)` becomes a thin wrapper — capture, transcribe, call
+  `dispatch_result` — kept exactly as-is so every existing M3b test for it
+  keeps passing unmodified. Symmetrically, `RavenSpokenFireSource` gains
+  `check_result(result: AsrResult, now: float) -> bool` — the existing
+  match/cooldown/edge-setting logic, returning whether this call *consumed*
+  the result as a fire trigger (the signal `VoiceHostSession` uses for fire
+  precedence) — and `record_and_check(now)` becomes the same kind of thin,
+  behavior-preserving wrapper around it.
+- `InputPipeline` gains one new optional constructor parameter,
+  `voice_commands: VoiceCommandSource | None = None` (protocol:
+  `drain_commands() -> list[RouterCall]`), alongside its existing
+  `spoken_fire` parameter — `ActionRouter` stays exactly as private as it is
+  today. `tick()` drains it once per call and replays each `RouterCall` onto
+  its own private `self._router`, the same pattern the existing
+  `spoken_fire_edge()` check already uses — with one exception: a voice
+  `RouterCall` carrying `Action.PAUSE` (kind `"discrete"`) routes through the
+  existing `toggle_pause()` instead of a direct `self._router.discrete()`
+  call, so `InputPipeline.paused` stays truthful for any producer of
+  `Action.PAUSE`, not only gaze/click. Without this, a spoken "pause"
+  desynchronises `paused` from the actual game state, and hiding the host
+  while voice-paused sends a second `DISCRETE PAUSE` that un-pauses the game
+  while it is concealed (final whole-branch review, C1). `host_widget.py`
+  passes the same `VoiceHostSession` instance to both `spoken_fire=` and
+  `voice_commands=`.
+- **Listen-window fix.** `VoiceWorker`/`RavenSpokenFireSource` currently call
+  `audio.start()` immediately followed by `audio.stop()` — invisible in
+  M3b's tests, where `FakeAudioSource` returns a pre-canned buffer regardless
+  of timing, but against a real microphone this captures essentially no
+  audio at all. Both classes gain a `listen_window_s: float = 0.0` and
+  `sleep: Callable[[float], None] = time.sleep` constructor parameter; a
+  real wait is inserted between `start()` and `stop()` only when
+  `listen_window_s > 0`. The `0.0` default is fully backward-compatible —
+  existing M3b tests need no changes. In the implementation, `VoiceHostSession`
+  does not pass a real window into either class: it performs its own timed
+  capture directly (`audio.start()` / `sleep(listen_window_s)` / `audio.stop()`
+  / `backend.transcribe()`, once per cycle) and calls `check_result`/
+  `dispatch_result` directly against the shared result, following directly
+  from the one-capture-per-cycle design above. `listen_window_s`/`sleep` on
+  `VoiceWorker`/`RavenSpokenFireSource` therefore remain default-`0.0`/unused
+  in today's production path — kept on those two classes only for any future
+  or test caller that uses `record_and_dispatch`/`record_and_check` directly
+  (final whole-branch review, M2).
+- **`DoomHostWidget` injection seam.** `DoomHostWidget.__init__` gains an
+  optional injected `voice_session`/`voice_session_factory` parameter,
+  matching the existing `ipc_server`/`input_pipeline` injection pattern —
+  tests substitute a fake session without needing real threading or Raven
+  Framework.
+
+**Data flow.** Startup (`showEvent`, first run): construct the real
+`AudioSource`/`AsrBackend`; construct `VoiceHostSession` (state: created —
+**not** started yet); construct `InputPipeline(..., spoken_fire=session,
+voice_commands=session)`, wiring both to the session; only once the host,
+pipeline, and IPC connection are all confirmed ready does `session.start()`
+run. This ordering matters: if `InputPipeline` construction fails, no voice
+thread was ever started, so there is nothing to leak or clean up.
+Hide/IPC-disconnect/engine-end: `session.suspend()`. Re-show once ready
+again: `session.resume()`. Each Qt tick while running: `spoken_fire_edge()`
+drains the fire flag; `drain_commands()` drains the command queue and
+replays every `RouterCall` onto the real router. Shutdown (`cleanup()`):
+the voice producer is stopped **first** — `session.close()` — *before*
+`self._pipeline`/`self._server`/`self._reader`/`self._engine` are torn down,
+so nothing still-live can hand a result to an object that's already being
+destroyed; the existing teardown order for those four follows unchanged
+after that.
+
+**Error handling.**
+- `VoiceWorker`/`RavenSpokenFireSource`'s own crash isolation (M3b) is
+  unaffected by threading — both stay fully confined to the one background
+  thread.
+- `VoiceHostSession`'s own loop wraps each pass in its own `try/except
+  Exception`, to catch a bug in this new orchestration code specifically
+  (not already caught inside the wrapped classes). **Two separate
+  consecutive-failure counters** — one for the fire-classification step, one
+  for the command-classification step — each incremented only by a failure
+  in its own step and **reset only by a success in that same step**. (The
+  first draft used one shared counter reset by *any* success; since fire is
+  classified every single cycle and command only when fire didn't consume
+  the result, a shared counter meant frequent fire successes could reset the
+  counter moments before a persistently failing command step, making that
+  threshold practically unreachable. Separate counters close that gap.)
+  Either counter reaching its threshold disables the session, exposed for
+  tests/introspection.
+- Construction: `RavenMicrophoneSource.__init__` is genuinely lazy — it
+  never touches the real `Microphone` until the first `start()`, so it
+  never raises. `RavenAiHelperBackend.__init__` is **not** fully lazy: when
+  an API key is present, it calls its `helper_factory` immediately,
+  catching any exception and latching `_unavailable` rather than raising —
+  only the `raven_framework` *import* itself is deferred (inside the
+  factory function, never at module scope). Both are therefore safe to
+  construct unconditionally before `session.start()` runs — neither ever
+  raises — but for a different reason each, and the spec should say so
+  precisely rather than call both uniformly "lazy". A missing key or
+  missing Prism entitlement surfaces through the existing, already-tested
+  `LOCAL_ERROR`/crash-isolation paths either way.
+- **Shutdown is bounded but not a cancellation guarantee.** The thread is
+  daemonic and checks a `threading.Event` each pass; `close()` sets it and
+  joins with a bounded timeout. A bounded join does **not** mean the
+  in-flight ASR call is cancelled — Python cannot interrupt a thread
+  mid-network-call. After the timeout elapses, `close()` returns regardless,
+  and the daemon thread may continue running until that call actually
+  returns (or the process exits) — this is accepted behavior, not a promise
+  of immediate shutdown, and the daemon flag guarantees it can never block
+  process exit. What *is* guaranteed: because of the epoch mechanism above,
+  whenever that late call does return, its result is discarded on arrival —
+  `close()` bumps the epoch like `suspend()` does — so a late result can
+  never reach a queue, and therefore never reach the router, after shutdown
+  has begun.
+
+**Testing.** Nearly all policy (capture/dispatch sequencing, fire
+precedence, queue draining, the `RouterCall` shape, the listen-window wait)
+is tested by calling an internal `_run_once()`-style step directly and
+synchronously against fakes — no real thread, no sleep-based timing, no
+flakiness. A small number of genuine integration tests start a real thread
+and use bounded polling (wait-up-to-a-timeout) rather than fixed sleeps.
+Specific cases beyond the obvious:
+- A spoken command during what would have been a fire-only cycle under the
+  old design (and vice versa) is no longer lost — one shared `AsrResult`,
+  tried against both classifiers, fire first.
+- Fire precedence is enforced structurally: `check_result` returning `True`
+  means `dispatch_result` is never called that cycle, verified directly
+  (today's closed grammar has no real phrase collision with "pew pew", so
+  this is proven via the classifiers' return-value contract, not by
+  constructing an ambiguous phrase).
+- The two failure counters are independent: repeated fire-step successes do
+  not reset a failing command-step counter, and vice versa.
+- Suspend/resume: results produced by a cycle whose capture began before
+  `suspend()` are discarded on arrival (the epoch check); both queues are
+  empty immediately after `suspend()`; `resume()` starts fresh, with nothing
+  from before replayed.
+- **Shutdown while the backend is blocked**, extended: a fake backend whose
+  `transcribe()` never returns until released. `close(timeout_s=...)` must
+  still return within its bounded timeout without hanging process shutdown
+  (the pre-existing case) — *and*, after the test then releases the fake
+  backend so the blocked call finally completes, the late result must be
+  provably discarded: neither queue receives anything, and a subsequent
+  `drain_commands()`/`spoken_fire_edge()` call sees nothing new.
+- An `InputPipeline` integration test wiring both `spoken_fire=`/
+  `voice_commands=` to fakes, confirming a click and a spoken command don't
+  interfere.
+- A startup-ordering test: constructing `VoiceHostSession` never starts its
+  thread; only an explicit `start()`/`resume()` does — so a failed
+  `InputPipeline` construction between session-construction and session-start
+  leaves no thread running.
+
+**Validation.** The end-to-end path this ruling makes testable for the
+first time: Simulator microphone → `RavenMicrophoneSource` →
+`RavenAiHelperBackend` → transcript → `VoiceWorker` → `RouterCall` →
+`InputPipeline` → `ActionRouter` → IPC → DOOM. M3b's own PASS proved
+transcript→action and every component in isolation, never this whole chain
+— this is the first point at which a person can speak a real command and
+observe the running engine respond. Also confirm, at least once manually,
+that hiding and re-showing the host does not replay a stale voice result
+from before the hide (the lifecycle this ruling adds). Recorded as a short
+validation doc at `docs/validation/milestone-3b-host-integration.md` (not a
+new milestone checklist/result pair): environment/build, the spoken
+command, expected vs. observed action, approximate latency if easily
+measured, PASS/FAIL, and limitations. **Does not close the Prism
+hardware/performance gate** (still PENDING per R15) — this is a Simulator-
+microphone validation only.
+
+**Explicitly out of scope.** The Prism hardware/performance gate itself
+(real mic entitlement, measured ASR latency/accuracy on real hardware,
+"pew pew" false-positive/negative rate, CPU/RAM/thermal) — unchanged from
+R15, not affected or advanced by this ruling beyond making the Simulator
+path testable.
+
+**Cost if wrong.** Fire precedence and the per-step failure counters are
+`VoiceHostSession`-internal — a wrong default is adjustable there without
+touching `VoiceWorker`, `RavenSpokenFireSource`, or `InputPipeline`. If a
+real deployment later needs the two paths on genuinely independent capture
+schedules after all (rejected here since the two classifiers now always
+share one cycle's result), that is a `VoiceHostSession`-internal change
+too, and would need to reopen the mic-sharing question this ruling settled
+by keeping exactly one capture per cycle.
 
 ---
 

@@ -138,3 +138,70 @@ def test_a_transcript_or_empty_or_failure_resets_the_local_error_counter() -> No
 
     assert worker.disabled is False
     assert sent == []
+
+
+def test_dispatch_result_matches_and_routes_without_its_own_capture() -> None:
+    router, sent = _router()
+    worker = VoiceWorker(FakeAudioSource(b"unused"), FakeAsrBackend(), router)
+
+    worker.dispatch_result(AsrResult(AsrStatus.TRANSCRIPT, "pause"))
+
+    assert sent == [Message.discrete(int(Action.PAUSE))]
+
+
+def test_record_and_dispatch_still_captures_then_delegates_to_dispatch_result() -> None:
+    router, sent = _router()
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    audio = FakeAudioSource(b"clip")
+    worker = VoiceWorker(audio, backend, router)
+
+    worker.record_and_dispatch(0.0)
+
+    assert sent == [Message.discrete(int(Action.PAUSE))]
+    assert audio.started is True and audio.stopped is True
+    assert backend.calls == [b"clip"]
+
+
+def test_dispatch_result_disabled_is_a_noop() -> None:
+    router, sent = _router()
+    worker = VoiceWorker(FakeAudioSource(b"unused"), FakeAsrBackend(), router)
+    worker.disabled = True
+
+    worker.dispatch_result(AsrResult(AsrStatus.TRANSCRIPT, "pause"))
+
+    assert sent == []
+
+
+def test_dispatch_result_isolates_a_matching_crash() -> None:
+    router, sent = _router()
+    worker = VoiceWorker(FakeAudioSource(b"unused"), FakeAsrBackend(), router)
+    worker._router = None  # forces an AttributeError inside dispatch_result's own try
+
+    worker.dispatch_result(AsrResult(AsrStatus.TRANSCRIPT, "pause"))  # must not raise
+
+    assert worker.disabled is True
+
+
+def test_listen_window_waits_between_start_and_stop_when_positive() -> None:
+    waits: list[float] = []
+    router, sent = _router()
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    worker = VoiceWorker(
+        FakeAudioSource(b"clip"), backend, router,
+        listen_window_s=3.0, sleep=waits.append,
+    )
+
+    worker.record_and_dispatch(0.0)
+
+    assert waits == [3.0]
+
+
+def test_listen_window_zero_default_never_sleeps() -> None:
+    waits: list[float] = []
+    router, sent = _router()
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pause")])
+    worker = VoiceWorker(FakeAudioSource(b"clip"), backend, router, sleep=waits.append)
+
+    worker.record_and_dispatch(0.0)
+
+    assert waits == []

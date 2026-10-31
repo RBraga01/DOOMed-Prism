@@ -244,9 +244,12 @@ def test_showevent_passes_the_viewport_surface_explicitly_to_the_pipeline(qtbot,
     real_init = InputPipeline.__init__
 
     @functools.wraps(real_init)
-    def spy_init(self, source, send, *, surface=None, spoken_fire=None):
+    def spy_init(self, source, send, *, surface=None, spoken_fire=None, voice_commands=None):
         captured["surface"] = surface
-        real_init(self, source, send, surface=surface, spoken_fire=spoken_fire)
+        real_init(
+            self, source, send,
+            surface=surface, spoken_fire=spoken_fire, voice_commands=voice_commands,
+        )
 
     monkeypatch.setattr("pewpew.host_widget.InputPipeline.__init__", spy_init)
     try:
@@ -484,3 +487,211 @@ def test_cleanup_order_includes_pipeline_release_and_server_close(qtbot) -> None
     assert order == ["release", "server", "reader", "engine"]
     host.cleanup()  # idempotent: pipeline and server are None now, nothing re-runs
     assert order == ["release", "server", "reader", "engine"]
+
+
+class _FakeVoiceSession:
+    def __init__(self) -> None:
+        self.start_calls = 0
+        self.suspend_calls = 0
+        self.resume_calls = 0
+        self.close_calls = 0
+
+    def start(self) -> None:
+        self.start_calls += 1
+
+    def suspend(self) -> None:
+        self.suspend_calls += 1
+
+    def resume(self) -> None:
+        self.resume_calls += 1
+
+    def close(self, timeout_s: float = 6.0) -> None:
+        self.close_calls += 1
+
+    def spoken_fire_edge(self) -> bool:
+        return False
+
+    def drain_commands(self) -> list:
+        return []
+
+
+def _voice_ipc_host(qtbot, *, engine=None, reader=None, server=None, voice_session=None):
+    """Like _ipc_host, but with a REAL InputPipeline (not the _Pipeline fake)
+    wired to an injected fake voice session -- so tick()/showEvent/hideEvent
+    exercise the actual wiring this task adds, not a stand-in."""
+    engine = engine or _Engine()
+    engine.start = lambda *, ipc_address=None: setattr(engine, "ipc_arg", ipc_address) or 8128
+    reader = reader or _Reader()
+    server = server or _Server()
+    voice_session = voice_session or _FakeVoiceSession()
+    config = SimpleNamespace(viewport_width=640, viewport_height=480)
+    host = DoomHostWidget(
+        config, engine=engine, frame_reader=reader,
+        ipc_server=server, voice_session=voice_session,
+    )
+    qtbot.addWidget(host)
+    return host, engine, reader, server, voice_session
+
+
+def test_voice_session_starts_once_ipc_first_connects(qtbot) -> None:
+    host, engine, reader, server, voice = _voice_ipc_host(qtbot)
+    host.show()
+    assert voice.start_calls == 0  # not yet -- server.is_connected is still False
+
+    server.is_connected = True
+    reader.try_open()
+    reader.set_frame(counter=1, byte=0x20)
+    host._on_tick()
+
+    assert voice.start_calls == 1
+
+    host._on_tick()  # a later tick with is_connected still True must not re-start
+    assert voice.start_calls == 1
+
+
+def test_voice_session_suspends_on_hide_and_resumes_on_reshow(qtbot) -> None:
+    # I2: resume() is gated on the IPC connection actually being up (Fix 3),
+    # so this real-world path -- host shown, IPC connected, hide, re-show --
+    # must set server.is_connected True for resume() to fire at all.
+    host, _, _, server, voice = _voice_ipc_host(qtbot)
+    server.is_connected = True
+    host.show()
+
+    host.hide()
+    assert voice.suspend_calls == 1
+
+    host.show()
+    assert voice.resume_calls == 1
+
+
+def test_voice_session_suspends_on_ipc_disconnect(qtbot) -> None:
+    host, _, _, _, voice = _voice_ipc_host(qtbot)
+    host.show()
+
+    host._on_ipc_disconnect()
+
+    assert voice.suspend_calls == 1
+
+
+def test_reshow_after_ipc_disconnect_does_not_resume_voice(qtbot) -> None:
+    """I2: after _on_ipc_disconnect (which suspends voice and closes the
+    server, but neither sets _shutdown_requested nor clears _started), a
+    subsequent hide -> re-show must NOT resume voice -- the connection it
+    would resume against is already dead, so resuming would leave the
+    microphone and cloud ASR running indefinitely with every result
+    silently discarded."""
+    host, _, _, server, voice = _voice_ipc_host(qtbot)
+    server.is_connected = True
+    host.show()
+
+    # In the real IpcServer, the socket-level disconnect flips is_connected
+    # to False before on_disconnect (-> _on_ipc_disconnect) ever fires --
+    # the fake server doesn't do that automatically, so it's set explicitly
+    # here to match.
+    server.is_connected = False
+    host._on_ipc_disconnect()
+    host.hide()
+    host.show()
+
+    assert voice.resume_calls == 0
+
+
+def test_on_tick_re_affirms_suspend_every_tick_while_disconnected(qtbot) -> None:
+    """Final-review re-review hardening: _on_ipc_disconnect() suspends voice
+    once but does not stop the timer, so ticks (and drains) continue against
+    a dead link. A suspend() landing mid-capture can, in one narrow
+    interleaving, leave one queue entry that an immediate drain wouldn't
+    filter (see host_session.py's epoch-stamping docstring) -- re-affirming
+    suspend() every tick while disconnected bumps the epoch again before any
+    drain, shrinking exposure to at most one tick instead of until the next
+    manual hide/show."""
+    reader = _Reader()
+    host, _, reader, server, voice = _voice_ipc_host(qtbot, reader=reader)
+    server.is_connected = True
+    host.show()
+    reader.try_open()
+    reader.set_frame(counter=1, byte=0x20)
+    host._on_tick()  # latches _ipc_ever_connected = True
+
+    server.is_connected = False
+    host._on_ipc_disconnect()
+    before = voice.suspend_calls
+    host._on_tick()
+    host._on_tick()
+
+    assert voice.suspend_calls == before + 2  # once per tick while disconnected
+
+
+def test_voice_session_suspends_when_the_engine_dies(qtbot) -> None:
+    reader = _Reader()
+    host, engine, reader, _, voice = _voice_ipc_host(qtbot, reader=reader)
+    host.show()
+    reader.try_open()
+    reader.set_frame(counter=1, byte=0x20)
+    engine._return = 0  # child has exited
+
+    host._on_tick()
+
+    assert voice.suspend_calls == 1
+
+
+def test_voice_pause_then_hide_sends_no_second_discrete_pause(qtbot) -> None:
+    """C1: a voice-drained PAUSE must flip InputPipeline.paused (via
+    toggle_pause()), so hideEvent's already-paused branch is taken and no
+    second DISCRETE PAUSE reaches the wire -- the exact inversion the final
+    whole-branch review traced end to end."""
+    from pewpew.input.actions import Action
+    from pewpew.voice.host_session import RouterCall
+
+    reader = _Reader()
+    host, engine, reader, server, voice = _voice_ipc_host(qtbot, reader=reader)
+    host.show()
+    reader.try_open()
+    reader.set_frame(counter=1, byte=0x20)
+    server.is_connected = True
+    host._on_tick()  # latches _ipc_ever_connected, starts the voice session
+
+    voice.drain_commands = lambda: [RouterCall("discrete", Action.PAUSE)]
+    host._on_tick()  # pipeline.tick() drains the voice PAUSE
+    voice.drain_commands = lambda: []  # don't re-queue it on later ticks
+
+    assert host._pipeline.paused is True
+    pause_count_before = sum(1 for m in server.sent if getattr(m, "code", None) == 20)
+
+    host.hide()
+
+    pause_count_after = sum(1 for m in server.sent if getattr(m, "code", None) == 20)
+    assert pause_count_after == pause_count_before  # hide sent NO new DISCRETE PAUSE
+
+
+def test_cleanup_closes_voice_before_pipeline_server_reader_engine(qtbot) -> None:
+    order: list[str] = []
+    engine = _Engine()
+    engine.stop = lambda: order.append("engine")  # type: ignore[assignment]
+    reader = _Reader()
+    reader.close = lambda: order.append("reader")  # type: ignore[assignment]
+    server = _Server()
+    server.close = lambda: order.append("server")  # type: ignore[assignment]
+    voice = _FakeVoiceSession()
+    voice.close = lambda timeout_s=6.0: order.append("voice")  # type: ignore[assignment]
+    host, _, _, _, _ = _voice_ipc_host(
+        qtbot, engine=engine, reader=reader, server=server, voice_session=voice,
+    )
+    host.show()
+
+    host.cleanup()
+
+    assert order[0] == "voice"
+    assert order == ["voice", "server", "reader", "engine"]
+
+
+def test_a_host_without_an_injected_input_pipeline_constructs_a_real_voice_session_lazily(qtbot) -> None:
+    """Confirms the consequence documented at the top of this task: a real
+    VoiceHostSession is constructed (safe, lazy) but its thread never starts
+    when no real IPC connection ever completes."""
+    host = _host(qtbot)
+    host.show()
+    assert host._voice_session is not None
+    host._on_tick()  # server.is_connected is False (no real child connected)
+    assert host._voice_session._thread is None
+    host.cleanup()  # must not raise

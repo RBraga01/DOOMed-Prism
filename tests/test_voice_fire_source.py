@@ -110,3 +110,87 @@ def test_pew_pew_fires_again_after_the_cooldown_elapses() -> None:
     assert source.spoken_fire_edge() is True
     source.record_and_check(2.0)  # past the 1.0s cooldown
     assert source.spoken_fire_edge() is True
+
+
+def test_check_result_sets_the_edge_and_reports_consumed_without_its_own_capture() -> None:
+    source = RavenSpokenFireSource(FakeAsrBackend(), FakeAudioSource(b"unused"))
+
+    consumed = source.check_result(AsrResult(AsrStatus.TRANSCRIPT, "pew pew"), 0.0)
+
+    assert consumed is True
+    assert source.spoken_fire_edge() is True
+
+
+def test_check_result_returns_false_and_does_not_set_the_edge_for_a_non_match() -> None:
+    source = RavenSpokenFireSource(FakeAsrBackend(), FakeAudioSource(b"unused"))
+
+    consumed = source.check_result(AsrResult(AsrStatus.TRANSCRIPT, "pause"), 0.0)
+
+    assert consumed is False
+    assert source.spoken_fire_edge() is False
+
+
+def test_check_result_respects_the_cooldown_and_reports_not_consumed() -> None:
+    source = RavenSpokenFireSource(FakeAsrBackend(), FakeAudioSource(b"unused"), cooldown_s=1.0)
+    assert source.check_result(AsrResult(AsrStatus.TRANSCRIPT, "pew pew"), 0.0) is True
+    source.spoken_fire_edge()
+
+    consumed = source.check_result(AsrResult(AsrStatus.TRANSCRIPT, "pew pew"), 0.5)
+
+    assert consumed is False
+    assert source.spoken_fire_edge() is False
+
+
+def test_check_result_disabled_returns_false() -> None:
+    source = RavenSpokenFireSource(FakeAsrBackend(), FakeAudioSource(b"unused"))
+    source.disabled = True
+
+    consumed = source.check_result(AsrResult(AsrStatus.TRANSCRIPT, "pew pew"), 0.0)
+
+    assert consumed is False
+    assert source.spoken_fire_edge() is False
+
+
+def test_check_result_isolates_a_matching_crash() -> None:
+    source = RavenSpokenFireSource(FakeAsrBackend(), FakeAudioSource(b"unused"))
+    source._last_fire = 0.0  # Populate state so cooldown check is evaluated
+    source._cooldown_s = "not a number"  # forces a TypeError inside check_result's own try
+
+    consumed = source.check_result(AsrResult(AsrStatus.TRANSCRIPT, "pew pew"), 0.0)
+
+    assert consumed is False
+    assert source.disabled is True
+
+
+def test_record_and_check_still_captures_then_delegates_to_check_result() -> None:
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pew pew")])
+    audio = FakeAudioSource(b"clip")
+    source = RavenSpokenFireSource(backend, audio)
+
+    source.record_and_check(0.0)
+
+    assert source.spoken_fire_edge() is True
+    assert audio.started is True and audio.stopped is True
+    assert backend.calls == [b"clip"]
+
+
+def test_fire_listen_window_waits_between_start_and_stop_when_positive() -> None:
+    waits: list[float] = []
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pew pew")])
+    source = RavenSpokenFireSource(
+        backend, FakeAudioSource(b"clip"), listen_window_s=3.0, sleep=waits.append,
+    )
+
+    source.record_and_check(0.0)
+
+    assert waits == [3.0]
+
+
+def test_fire_listen_window_zero_default_never_sleeps() -> None:
+    waits: list[float] = []
+    backend = FakeAsrBackend([AsrResult(AsrStatus.TRANSCRIPT, "pew pew")])
+    source = RavenSpokenFireSource(backend, FakeAudioSource(b"clip"), sleep=waits.append)
+
+    source.record_and_check(0.0)
+
+    assert waits == []
